@@ -1,37 +1,23 @@
-# ✈️ TripMate AI — Multi-Agent Travel Planner with LangGraph & Local Custom Tools
+# ✈️ TripMate AI — Multi-Agent Travel Planner with LangGraph, MCP, Supervisor, HITL & Guardrails
 
-**TripMate AI** is an end-to-end multi-agent AI travel planning web application built with **LangGraph**, **FastAPI**, **Groq**, **PostgreSQL**, and **local custom Python tools**. It takes a natural-language travel request, fetches live flight information and hotel recommendations through custom local tools in `tools/`, builds a budget-aware day-by-day itinerary, and delivers a formatted travel plan with one-click copy and PDF download.
+**TripMate AI** is an end-to-end multi-agent AI travel planning web application built with **LangGraph**, **Model Context Protocol (MCP)**, **FastAPI**, **Groq**, and **PostgreSQL**. It validates incoming requests with an input guardrail, uses a dynamic **Supervisor Agent** to route tasks across specialized travel agents (`flight_agent`, `hotel_agent`, `weather_agent`, `budget_agent`, `itinerary_agent`), fetches live data through external and custom MCP servers, pauses at a **Human-in-the-Loop (HITL)** checkpoint for itinerary review, and compiles a polished 7-section travel plan.
 
 ---
 
 ## ✨ Key Features
 
-- **Multi-Agent LangGraph Workflow**: Sequential `StateGraph` coordinating four specialized agents (`flight_agent` → `hotel_agent` → `itinerary_agent` → `final_agent`).
-- **Local Custom Tools (`tools/`)**: Self-contained local Python tool modules (`flight_tool.py` and `tavily_tool.py`) imported directly by the LangGraph nodes—no external tool plugins or remote MCP tool servers required.
-- **Fast LLM Inference**: Powered by **Groq** via `langchain-groq` (`openai/gpt-oss-20b`).
-- **Persistent Thread Memory**: Uses `PostgresSaver` (`langgraph-checkpoint-postgres` + `psycopg`) to store conversation/graph checkpoints per `thread_id`.
-- **Modern Web UI**: FastAPI + Jinja2 frontend with quick-prompt chips, Markdown rendering (`marked.js`), `Ctrl + Enter` shortcut, copy-to-clipboard, and PDF export (`html2pdf.js`).
-- **Docker Ready**: Includes a `Dockerfile` and `.dockerignore` for containerized deployment.
-
----
-
-## 🛠️ Local Custom Tools (`tools/`)
-
-All agent tools in this project are implemented locally inside the [`tools/`](./tools) directory and imported directly into `backend.py`:
-
-### 1. Local Flight Search Tool — [`tools/flight_tool.py`](./tools/flight_tool.py)
-- **Function**: `search_flights(query: str, limit: int = 10)`
-- **Data Source**: [AviationStack](https://aviationstack.com/) live flights API (`https://api.aviationstack.com/v1/flights`) via `requests`.
-- **Local NLP & Airport Resolution**:
-  - Uses `airportsdata` (IATA airport database) and `pycountry` locally to resolve natural-language countries, aliases (e.g., `usa`, `uk`, `uae`, `dubai`), cities, or 3-letter IATA codes into departure and arrival airport codes (`parse_route`, `resolve_location_to_iata`, `find_location_mentions`).
-  - Supports full routes (`from X to Y`, `to Y from X`, `DAC to NRT`), single-ended queries (`from X`, `to X`), single-destination queries (falling back to `DEFAULT_ORIGIN_IATA`, default `DAC`), and global queries (`all countries`, `global flights`, `worldwide flights`).
-  - Formats airline name, flight IATA number, flight status, departure/arrival airports, IATA codes, terminals, gates, scheduled times, and delays.
-  - *Note*: AviationStack provides live/scheduled flight status data rather than ticket fares.
-
-### 2. Local Hotel & Web Search Tool — [`tools/tavily_tool.py`](./tools/tavily_tool.py)
-- **Function**: `tavily_search(query: str)`
-- **Data Source**: [Tavily](https://tavily.com/) Search API via `tavily-python` (`TavilyClient`).
-- **Behavior**: Queries `Best hotels for <user_query>`, retrieves the top 5 results, and formats each entry with title, URL, and a concise snippet (truncated at 300 characters to keep LLM prompts focused).
+- **Input Guardrail**: Screens user queries inside `supervisor_agent` to allow legitimate travel-planning requests (destinations, flights, hotels, weather, budgets, visas, transport, sightseeing, food, packing, itineraries) and block clearly unrelated, harmful, or illegal prompts (`guardrail_blocked_agent`).
+- **Dynamic Supervisor Routing**: Extracts structured `trip_constraints` (`destination`, `origin`, `duration`, `budget`, `travel_style`, `special_preferences`) and selects only the specialist agents required for the request, always culminating in `itinerary_agent`.
+- **Multi-Server MCP Integration (`mcp_client.py`)**:
+  - **Tavily MCP** (`streamable_http`): Live hotel and accommodation search (`tavily_search`).
+  - **AviationStack MCP** (`stdio` via `uvx aviationstack-mcp`): Airport and airline lookups (`list_airports`, `list_airlines`).
+  - **Custom Weather MCP Server** (`custom_weather_mcp_server.py` over `stdio` via `FastMCP`): Current weather (`get_current_weather`) and 5-step forecast (`get_forecast`) powered by OpenWeatherMap.
+  - Each MCP server initializes lazily and independently so a failure in one server does not break the others.
+- **Budget Feasibility Agent (`budget_agent`)**: Evaluates estimated cost categories, budget risk areas, money-saving options, and overall trip feasibility against the extracted constraints.
+- **Human-in-the-Loop (HITL) Approval**: Pauses execution after `itinerary_agent` using LangGraph's `interrupt()` in `human_approval_agent` and resumes via `Command(resume=...)` through `POST /api/travel/approve` with approval or revision feedback.
+- **Isolated PostgreSQL Persistence**: Stores graph state and HITL checkpoints per `hitl-`-prefixed `thread_id` in a dedicated `part3_hitl` PostgreSQL schema using `PostgresSaver`.
+- **Fast LLM Inference with TPM Protection**: Powered by **Groq** (`openai/gpt-oss-20b` via `langchain-groq`) with compact payload slicing to stay within 8,000 TPM limits.
+- **FastAPI Backend & Web UI**: Serves `templates/index.html` with quick-prompt buttons, Markdown rendering (`marked.js`), copy-to-clipboard, and PDF export (`html2pdf.js`).
 
 ---
 
@@ -40,53 +26,92 @@ All agent tools in this project are implemented locally inside the [`tools/`](./
 Defined in [`backend.py`](./backend.py) using LangGraph's `StateGraph(TravelState)`:
 
 ```text
-START ──▶ flight_agent ──▶ hotel_agent ──▶ itinerary_agent ──▶ final_agent ──▶ END
-               │                │                 │                  │
-        search_flights()  tavily_search()   ChatGroq LLM       ChatGroq LLM
-        (local tool)      (local tool)    (day-by-day plan)   (6-section output)
+START
+  │
+  ▼
+supervisor (Input Guardrail + Constraint Extraction + Agent Selection)
+  │
+  ├──[guardrail_allowed = False]──▶ guardrail_blocked ──▶ END
+  │
+  └──[guardrail_allowed = True]───▶ Dynamic Specialist Routing:
+        │
+        ├──▶ flight_agent   (AviationStack MCP: list_airports, list_airlines)
+        ├──▶ hotel_agent    (Tavily MCP: tavily_search)
+        ├──▶ weather_agent  (Custom Weather MCP: get_current_weather, get_forecast)
+        ├──▶ budget_agent   (ChatGroq budget feasibility analysis)
+        │
+        ▼
+  itinerary_agent (Draft itinerary + approval_request)
+        │
+        ▼
+  human_approval (LangGraph interrupt() — pauses for review)
+        │
+        ▼  [Resumed via POST /api/travel/approve -> Command(resume=...)]
+  final_agent (Polishes or revises plan into 7 sections)
+        │
+        ▼
+       END
 ```
 
 ### Shared State (`TravelState`)
-- `messages`: Accumulated LangChain messages (`AnyMessage`)
+- `messages`: Accumulated LangChain conversation messages (`AnyMessage`)
 - `user_query`: Original user travel prompt
-- `flight_results`: Formatted output from `tools/flight_tool.py`
-- `hotel_results`: Formatted output from `tools/tavily_tool.py`
-- `itinerary`: Practical, budget-aware itinerary generated by `itinerary_agent`
-- `llm_calls`: Step counter across graph execution
+- `guardrail_allowed` / `guardrail_reason`: Input guardrail decision and explanation
+- `selected_agents`: Ordered list of specialist agents chosen by the supervisor
+- `trip_constraints`: Extracted dictionary (`destination`, `origin`, `duration`, `budget`, `travel_style`, `special_preferences`)
+- `supervisor_reasoning`: Routing rationale from `supervisor_agent`
+- `flight_results`, `hotel_results`, `weather_results`, `budget_results`: Specialist outputs
+- `itinerary` / `approval_request`: Draft itinerary and prompt for human review
+- `approved` / `human_feedback`: HITL decision and revision notes
+- `final_response`: Final 7-section travel guide generated by `final_agent`
+- `llm_calls`: LLM call counter across the run
 
-### Output Structure (`final_agent`)
-The final assistant response is structured into six practical sections:
+### Final Output Structure (`final_agent`)
 1. **Trip Summary**
 2. **Flight Information**
 3. **Hotel Suggestions**
-4. **Day-by-Day Itinerary**
-5. **Estimated Budget**
-6. **Final Recommendations**
+4. **Weather Information**
+5. **Day-by-Day Itinerary**
+6. **Estimated Budget**
+7. **Final Recommendations**
+
+---
+
+## 🔌 MCP Servers & Tools
+
+Configured in [`mcp_client.py`](./mcp_client.py) using `MultiServerMCPClient`:
+
+| Server | Transport | Command / URL | Tools Used |
+| :--- | :--- | :--- | :--- |
+| `tavily` | `streamable_http` | `https://mcp.tavily.com/mcp/?tavilyApiKey=...` | `tavily_search` |
+| `aviationstack` | `stdio` | `uvx aviationstack-mcp` | `list_airports`, `list_airlines` |
+| `weather` | `stdio` | `python custom_weather_mcp_server.py` (`FastMCP`) | `get_current_weather`, `get_forecast` |
+
+### Custom Weather MCP Server ([`custom_weather_mcp_server.py`](./custom_weather_mcp_server.py))
+Built with `mcp.server.fastmcp.FastMCP("Weather MCP Server")`, exposing:
+- `get_current_weather(city: str)`: Queries OpenWeatherMap `/data/2.5/weather` (`units="metric"`) and returns temperature, feels-like temperature, humidity, condition description, and wind speed.
+- `get_forecast(city: str)`: Queries OpenWeatherMap `/data/2.5/forecast` (`units="metric"`) and returns the next 5 forecast intervals with timestamp, temperature, and weather description.
 
 ---
 
 ## 📁 Project Structure
 
 ```text
-TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph/
-├── app.py                  # FastAPI server, API routes, and static/template mounting
-├── backend.py              # LangGraph StateGraph, Groq LLM, and PostgresSaver checkpointer
-├── test.py                 # Interactive CLI test script for run_travel_agent
-├── tools/
-│   ├── __init__.py
-│   ├── flight_tool.py      # Local custom live flight search & IATA resolution tool
-│   └── tavily_tool.py      # Local custom Tavily hotel search tool
+TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Mcp--Supervisor-HITL-Guardrails/
+├── app.py                         # FastAPI server, /api/travel, /api/travel/approve, /health
+├── backend.py                     # LangGraph StateGraph, Supervisor, Guardrail, HITL & PostgresSaver
+├── mcp_client.py                  # MultiServerMCPClient setup & lazy tool initializers
+├── custom_weather_mcp_server.py   # Local FastMCP stdio server for OpenWeatherMap
 ├── templates/
-│   └── index.html          # Main web UI template
+│   └── index.html                 # Web UI template
 ├── static/
-│   ├── script.js           # API calls, thread persistence, Markdown & PDF export
-│   └── style.css           # Application styling
-├── requirements.txt        # Pinned Python dependencies
-├── Dockerfile              # Container build configuration (port 8000)
+│   ├── script.js                  # Frontend API calls, thread ID storage, Markdown & PDF export
+│   └── style.css                  # Application styling
+├── requirements.txt               # Pinned Python dependencies
+├── Dockerfile                     # Container build configuration (port 8000)
 ├── .dockerignore
 ├── .gitignore
-├── demo.excalidraw         # Architecture diagram (Excalidraw)
-├── LICENSE                 # MIT License
+├── LICENSE                        # MIT License
 └── README.md
 ```
 
@@ -97,36 +122,70 @@ TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph/
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/` | Serves the TripMate AI web interface (`templates/index.html`). |
-| `POST` | `/api/travel` | Accepts `{"message": "...", "thread_id": "..."}` and returns the generated plan, `thread_id`, `flight_results`, `hotel_results`, `itinerary`, and `llm_calls`. |
-| `GET` | `/health` | Health check returning `{"status": "ok", "message": "AI Travel Planner API is running"}`. |
+| `POST` | `/api/travel` | Starts a travel-planning run (`{"message": "...", "thread_id": "..."}`). Returns `thread_id`, `answer` (draft itinerary when paused), `requires_approval`, `approval_request`, specialist outputs, supervisor metadata, and `llm_calls`. |
+| `POST` | `/api/travel/approve` | Resumes a paused HITL thread (`{"thread_id": "...", "approved": true\|false, "feedback": "..."}`). Requires non-empty `feedback` when `approved` is `false`. |
+| `GET` | `/health` | Health check returning status and active features (`supervisor_agent`, `input_guardrail`, `human_in_the_loop`). |
+
+### Example HITL API Flow
+
+1. **Start planning** (`POST /api/travel`):
+```json
+{
+  "message": "Plan a 5-day trip to Tokyo from Dhaka under $1500."
+}
+```
+When paused at `human_approval`, the response includes `"requires_approval": true`, `"thread_id": "hitl-..."`, and the draft itinerary in `"answer"` / `"itinerary"`.
+
+2. **Approve or request revisions** (`POST /api/travel/approve`):
+```json
+{
+  "thread_id": "hitl-...",
+  "approved": false,
+  "feedback": "Swap day 3 for a day trip to Nikko and prefer budget capsule hotels."
+}
+```
+The graph resumes from the PostgreSQL checkpoint and returns the final 7-section plan.
 
 ---
 
 ## ⚙️ Environment Variables
 
-Create a `.env` file in the project root (excluded from Git via `.gitignore`) with the following variables:
+Create a `.env` file in the project root (ignored by Git via `.gitignore`):
 
 ```env
 GROQ_API_KEY=your_groq_api_key
 DATABASE_URL=postgresql://user:password@host:port/dbname
 TAVILY_API_KEY=your_tavily_api_key
 AVIATIONSTACK_API_KEY=your_aviationstack_api_key
-
-# Optional: Default origin IATA code when only a destination is specified (defaults to DAC)
-DEFAULT_ORIGIN_IATA=DAC
+OPENWEATHER_API_KEY=your_openweather_api_key
 ```
 
-> **Note**: `backend.py` automatically appends `sslmode=require` to `DATABASE_URL` if it is not already present (useful for hosted PostgreSQL instances such as Render).
+Optional LangSmith tracing variables:
+```env
+LANGSMITH_TRACING_V2=true
+LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+LANGSMITH_API_KEY=your_langsmith_api_key
+LANGSMITH_PROJECT=tripmate-ai
+```
+
+> **Notes**:
+> - `backend.py` automatically appends `sslmode=require` to `DATABASE_URL` if not already present and stores checkpoints in the `part3_hitl` schema.
+> - `mcp_client.py` reads `AVIATIONSTACK_API_KEY` from `.env` and forwards it to `aviationstack-mcp` as `AVIATION_STACK_API_KEY`.
 
 ---
 
 ## 🚀 Getting Started
 
+### Prerequisites
+- Python 3.11+
+- PostgreSQL database (local or hosted, e.g., Render / Neon / Supabase)
+- [`uv`](https://docs.astral.sh/uv/) installed and available on `PATH` (used for `uvx aviationstack-mcp`)
+
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/Ujjawal07msd/TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Local-custom-tools.git
-cd TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Local-custom-tools
+git clone https://github.com/Ujjawal07msd/TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Mcp--Supervisor-HITL-Guardrails.git
+cd TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Mcp--Supervisor-HITL-Guardrails
 ```
 
 ### 2. Create a Virtual Environment & Install Dependencies
@@ -145,15 +204,15 @@ Activate the virtual environment:
   source .venv/bin/activate
   ```
 
-Install requirements:
+Install dependencies:
 ```bash
 pip install -r requirements.txt
 ```
 
 ### 3. Configure `.env`
-Add your `GROQ_API_KEY`, `DATABASE_URL`, `TAVILY_API_KEY`, and `AVIATIONSTACK_API_KEY` to `.env`.
+Add `GROQ_API_KEY`, `DATABASE_URL`, `TAVILY_API_KEY`, `AVIATIONSTACK_API_KEY`, and `OPENWEATHER_API_KEY` to `.env`.
 
-### 4. Run the Web Application
+### 4. Run the Application
 
 ```bash
 python app.py
@@ -165,19 +224,7 @@ Or run Uvicorn directly:
 uvicorn app:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-Open your browser at `http://127.0.0.1:8000`.
-
-### 5. Run CLI Tests (Optional)
-
-Test the full multi-agent pipeline from the terminal:
-```bash
-python test.py
-```
-
-Test the local flight tool directly:
-```bash
-python tools/flight_tool.py
-```
+Open `http://127.0.0.1:8000` in your browser, or test the API docs at `http://127.0.0.1:8000/docs`.
 
 ---
 
@@ -193,18 +240,18 @@ Run the container with your `.env` file:
 docker run -p 8000:8000 --env-file .env tripmate-ai
 ```
 
-Then visit `http://localhost:8000`.
+> **Note**: If you need `aviationstack-mcp` inside Docker, ensure `uv` / `uvx` is installed in the container image.
 
 ---
 
 ## 🧰 Tech Stack
 
-- **Agent Orchestration**: LangGraph, LangChain Core
+- **Agent Orchestration**: LangGraph (`StateGraph`, `interrupt`, `Command`), LangChain Core
+- **MCP Integration**: `mcp` (`FastMCP`), `langchain-mcp-adapters` (`MultiServerMCPClient`), Tavily MCP, `aviationstack-mcp`
 - **LLM Provider**: Groq (`openai/gpt-oss-20b` via `langchain-groq`)
-- **State Persistence**: PostgreSQL (`langgraph-checkpoint-postgres`, `psycopg`)
-- **Local Custom Tools**: AviationStack REST API, Tavily Search API, `airportsdata`, `pycountry`
-- **Backend API**: FastAPI, Uvicorn, Pydantic, Jinja2
-- **Frontend**: HTML, CSS, Vanilla JavaScript, `marked.js`, `html2pdf.js`
+- **State Persistence**: PostgreSQL (`langgraph-checkpoint-postgres`, `psycopg`, `psycopg_pool`)
+- **External APIs**: Tavily Search, AviationStack, OpenWeatherMap
+- **Backend & Frontend**: FastAPI, Uvicorn, Pydantic, Jinja2, Vanilla JS, `marked.js`, `html2pdf.js`
 
 ---
 
