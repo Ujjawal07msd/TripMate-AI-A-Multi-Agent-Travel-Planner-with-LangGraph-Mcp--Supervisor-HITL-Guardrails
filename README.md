@@ -1,60 +1,133 @@
-# ✈️ TripMate AI — Multi-Agent Travel Planner with LangGraph, MCP, Supervisor, HITL & Guardrails
+# ✈️ TripMate AI — Dynamic Multi-Agent Travel Planner (MCP, Supervisor, Guardrails & HITL)
 
-**TripMate AI** is an end-to-end multi-agent AI travel planning web application built with **LangGraph**, **Model Context Protocol (MCP)**, **FastAPI**, **Groq**, and **PostgreSQL**. It validates incoming requests with an input guardrail, uses a dynamic **Supervisor Agent** to route tasks across specialized travel agents (`flight_agent`, `hotel_agent`, `weather_agent`, `budget_agent`, `itinerary_agent`), fetches live data through external and custom MCP servers, pauses at a **Human-in-the-Loop (HITL)** checkpoint for itinerary review, and compiles a polished 7-section travel plan.
+**Live Demo (Part 3):** [https://tripmate-ai-a-multi-agent-travel-planner-g65z.onrender.com](https://tripmate-ai-a-multi-agent-travel-planner-g65z.onrender.com)
+
+A production-oriented agentic travel planning system built with **LangGraph**, **FastAPI**, **Groq (`openai/gpt-oss-20b`)**, **Model Context Protocol (MCP)**, and **PostgreSQL**. TripMate AI transitions from a static, linear multi-agent pipeline to an intent-driven dynamic graph featuring **model-based input guardrails**, **supervisor routing**, **live MCP tool integrations**, **budget feasibility analysis**, and **Human-in-the-Loop (HITL)** draft review and revision.
 
 ---
 
-## ✨ Key Features
+## Project Evolution & Live Deployments
+
+| Stage | Architecture & Focus | GitHub Repository | Live Demo |
+| :--- | :--- | :--- | :--- |
+| **Part 1 — Sequential Multi-Agent Baseline (Local Custom Tools)** | Baseline sequential LangGraph workflow using local custom Python tool functions, FastAPI backend, and PostgreSQL state persistence (`public` schema). | [GitHub Repo](https://github.com/Ujjawal07msd/TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Local-custom-tools) | [Live Demo](https://tripmate-ai-a-multi-agent-travel-planner-b4pv.onrender.com) |
+| **Part 2 — Model Context Protocol (MCP) Integration** | Replaced static local helpers with standardized MCP servers (`MultiServerMCPClient`) across remote Streamable HTTP (`Tavily`), `uvx` stdio (`AviationStack`), and custom `FastMCP` stdio (`OpenWeather`), with PostgreSQL schema isolation (`part2_mcp`). | [GitHub Repo](https://github.com/Ujjawal07msd/TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Mcp) | [Live Demo](https://tripmate-ai-a-multi-agent-travel-planner-cxfz.onrender.com) |
+| **Part 3 — Dynamic Supervisor, Input Guardrails, Budget Agent & HITL (This Repo)** | Added model-based input guardrails, dynamic intent-driven supervisor routing with structured constraint extraction, a dedicated budget analysis agent, resumable HITL draft review/feedback (`interrupt()` and `Command(resume=...)`), and PostgreSQL schema isolation (`part3_hitl`). | [GitHub Repo](https://github.com/Ujjawal07msd/TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Mcp--Supervisor-HITL-Guardrails) | [Live Demo](https://tripmate-ai-a-multi-agent-travel-planner-g65z.onrender.com) |
+
+---
+
+## 1. Problem Definition & Architectural Evolution
+
+### Why Naive Agent Pipelines Fall Short
+1. **Unfiltered Inputs & Boundary Violations:** Passing raw user prompts straight into tool-calling agents wastes tokens on off-topic requests and exposes the system to harmful or unsafe instructions.
+2. **Rigid Sequential Execution & Wasted Compute:** A fixed `A -> B -> C -> D` graph runs every specialist even when a query only asks for flights and hotels, increasing latency, external API calls, and LLM token spend.
+3. **Tightly Coupled Tool Wrappers:** Hardcoding raw API calls inside each agent node makes tools harder to swap, standardize, or reuse across different agents and clients.
+4. **No Human Checkpoint Before Finalization:** Generating a final travel plan in one shot leaves no opportunity for the traveler to review a draft, approve it as-is, or request targeted adjustments before final formatting.
+
+### Three-Stage Progression
+* **Part 1 — Sequential Multi-Agent Baseline (Local Custom Tools):** Baseline sequential LangGraph workflow using local custom Python tool functions, FastAPI backend, and PostgreSQL state persistence (`public` schema). ([GitHub](https://github.com/Ujjawal07msd/TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Local-custom-tools) | [Live Demo](https://tripmate-ai-a-multi-agent-travel-planner-b4pv.onrender.com))
+* **Part 2 — Model Context Protocol (MCP) Integration:** Replaced static local helpers with standardized MCP servers (`MultiServerMCPClient`) across remote Streamable HTTP (`Tavily`), `uvx` stdio (`AviationStack`), and custom `FastMCP` stdio (`OpenWeather`), with PostgreSQL schema isolation (`part2_mcp`). ([GitHub](https://github.com/Ujjawal07msd/TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Mcp) | [Live Demo](https://tripmate-ai-a-multi-agent-travel-planner-cxfz.onrender.com))
+* **Part 3 — Dynamic Supervisor, Input Guardrails, Budget Agent & HITL (Current Repository):** Added model-based input guardrails, dynamic intent-driven supervisor routing with structured constraint extraction, a dedicated budget analysis agent, resumable HITL draft review/feedback (`interrupt()` and `Command(resume=...)`), and PostgreSQL schema isolation (`part3_hitl`). ([GitHub](https://github.com/Ujjawal07msd/TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Mcp--Supervisor-HITL-Guardrails) | [Live Demo](https://tripmate-ai-a-multi-agent-travel-planner-g65z.onrender.com))
+
+---
+
+## 2. Core Theoretical Concepts
+
+### A. Stateful Agent Graphs & Reducers (`TravelState`)
+* **Typed State Schema:** LangGraph models workflows as directed state graphs where each node reads from a shared `TravelState` dictionary and returns partial state updates.
+* **List Reducers (`Annotated[list[AnyMessage], operator.add]`):** While scalar fields (`user_query`, `itinerary`, `budget_results`, `final_response`) overwrite with the latest node output, `messages` uses `operator.add` so conversation/execution logs append across steps rather than clobbering prior entries.
+* **Structured Constraint Extraction (`trip_constraints`):** Captures `destination`, `origin`, `duration`, `budget`, `travel_style`, and `special_preferences` once at routing time so downstream specialist and itinerary nodes share structured context.
+
+### B. Input Guardrails: Model-Based vs. Deterministic
+* **Deterministic Guardrails:** Rely on regexes, keyword blocklists, or hardcoded rules. They are fast and predictable, but brittle against phrasing variations, synonyms, or multi-step jailbreaks.
+* **Model-Based Guardrails:** Delegate semantic intent and safety classification to an LLM using a strict schema (`{"allowed": bool, "reason": str}`) paired with a JSON extractor (`_json_from_llm`). This handles nuanced travel relevance and harmful intent better than static rules, while a `try/except` fallback prevents transient parsing issues from breaking valid requests.
+* **Early Short-Circuit Routing:** When `guardrail_allowed` is `False`, `route_from_supervisor` routes straight to `guardrail_blocked -> END`, avoiding unnecessary specialist or MCP calls.
+
+### C. Supervisor Pattern & Conditional Routing
+* **Centralized Intent Routing:** Instead of hardcoding every edge, `supervisor_agent` inspects the query, chooses only relevant specialist agents (`flight_agent`, `hotel_agent`, `weather_agent`, `budget_agent`), and always includes `itinerary_agent` to synthesize the draft.
+* **Canonical Ordering & Dynamic Hopping:** Selected agents are normalized against `AGENT_ORDER` (`flight_agent -> hotel_agent -> weather_agent -> budget_agent -> itinerary_agent`) so dependencies flow in a sensible order, and `route_after_agent` skips unselected nodes dynamically.
+
+### D. Model Context Protocol (MCP) & Transports
+MCP standardizes how LLM hosts/clients discover and invoke external tools via JSON-RPC over well-defined transports:
+* **`stdio` (Standard I/O):** The client spawns the MCP server as a child process and communicates over `stdin`/`stdout`. Used here for `custom_weather_mcp_server.py` (launched via `sys.executable`) and `aviationstack-mcp` (launched via `uvx`). Because the client manages the subprocess lifecycle, you do not start `custom_weather_mcp_server.py` manually in a separate terminal.
+* **Streamable HTTP:** Connects to a remote MCP endpoint over HTTP (`https://mcp.tavily.com/mcp/...`), used for live web/hotel search via `tavily_search`.
+* **Independent Lazy Initialization:** Each MCP server in [`mcp_client.py`](./mcp_client.py) initializes separately on demand so a failure in one server does not prevent the others from running.
+
+### E. Human-in-the-Loop (HITL): `interrupt()`, Checkpointing & `Command(resume=...)`
+* **Why Checkpointing Is Mandatory:** Pausing an agent workflow across an asynchronous human review requires saving the graph's execution state and call stack to durable storage (PostgreSQL) keyed by `thread_id` (namespaced with `hitl-` via `make_hitl_thread_id`).
+* **How `interrupt()` Works:** Calling `interrupt(payload)` inside `human_approval_agent` suspends execution at that exact point and surfaces `payload` (`question`, `draft_itinerary`, `approval_request`, `selected_agents`, `supervisor_reasoning`, `expected_response`) to the API/UI layer under `__interrupt__`.
+* **How `Command(resume=...)` Works:** When the user approves or submits revision feedback, `resume_travel_agent` invokes `travel_graph.invoke(Command(resume={"approved": ..., "feedback": ...}), config={"configurable": {"thread_id": thread_id}})`. LangGraph reloads the checkpoint for that `thread_id`, passes the resume value back as the return value of `interrupt()`, and continues into `final_agent`—which either polishes the approved draft or incorporates the user's feedback before producing the final 7-section response.
+
+### F. Database Schema Isolation (`part3_hitl`)
+* Reusing a single PostgreSQL database across multiple project iterations can clutter table views or mix state if `thread_id` values collide.
+* Creating a dedicated schema (`part3_hitl`) and setting `options="-c search_path=part3_hitl,public"` on the `psycopg` connection scopes Part 3's checkpoint tables cleanly while keeping the same database credentials and connection string.
+
+---
+
+## 3. ✨ Key Features
 
 - **Input Guardrail**: Screens user queries inside `supervisor_agent` to allow legitimate travel-planning requests (destinations, flights, hotels, weather, budgets, visas, transport, sightseeing, food, packing, itineraries) and block clearly unrelated, harmful, or illegal prompts (`guardrail_blocked_agent`).
-- **Dynamic Supervisor Routing**: Extracts structured `trip_constraints` (`destination`, `origin`, `duration`, `budget`, `travel_style`, `special_preferences`) and selects only the specialist agents required for the request, always culminating in `itinerary_agent`.
+- **Dynamic Supervisor Routing**: Extracts structured `trip_constraints` and selects only the specialist agents required for the request, always culminating in `itinerary_agent`.
 - **Multi-Server MCP Integration (`mcp_client.py`)**:
   - **Tavily MCP** (`streamable_http`): Live hotel and accommodation search (`tavily_search`).
   - **AviationStack MCP** (`stdio` via `uvx aviationstack-mcp`): Airport and airline lookups (`list_airports`, `list_airlines`).
   - **Custom Weather MCP Server** (`custom_weather_mcp_server.py` over `stdio` via `FastMCP`): Current weather (`get_current_weather`) and 5-step forecast (`get_forecast`) powered by OpenWeatherMap.
-  - Each MCP server initializes lazily and independently so a failure in one server does not break the others.
-- **Budget Feasibility Agent (`budget_agent`)**: Evaluates estimated cost categories, budget risk areas, money-saving options, and overall trip feasibility against the extracted constraints.
-- **Human-in-the-Loop (HITL) Approval**: Pauses execution after `itinerary_agent` using LangGraph's `interrupt()` in `human_approval_agent` and resumes via `Command(resume=...)` through `POST /api/travel/approve` with approval or revision feedback.
-- **Isolated PostgreSQL Persistence**: Stores graph state and HITL checkpoints per `hitl-`-prefixed `thread_id` in a dedicated `part3_hitl` PostgreSQL schema using `PostgresSaver`.
-- **Fast LLM Inference with TPM Protection**: Powered by **Groq** (`openai/gpt-oss-20b` via `langchain-groq`) with compact payload slicing to stay within 8,000 TPM limits.
+- **Budget Feasibility Agent (`budget_agent`)**: Evaluates estimated cost categories, budget risk areas, money-saving suggestions, and overall trip feasibility against the extracted constraints.
+- **Human-in-the-Loop (HITL) Approval**: Pauses after `itinerary_agent` via `interrupt()` and resumes via `POST /api/travel/approve` (`Command(resume=...)`) with approval or revision feedback.
+- **TPM-Aware Payload Slicing**: Compactly slices MCP payloads and upstream outputs to stay under Groq's 8,000 TPM limit, with a brief pause before `final_agent`.
 - **FastAPI Backend & Web UI**: Serves `templates/index.html` with quick-prompt buttons, Markdown rendering (`marked.js`), copy-to-clipboard, and PDF export (`html2pdf.js`).
 
 ---
 
-## 🧠 Multi-Agent Architecture
+## 4. 🧠 System Architecture & Workflow
 
 Defined in [`backend.py`](./backend.py) using LangGraph's `StateGraph(TravelState)`:
 
 ```text
-START
-  │
-  ▼
-supervisor (Input Guardrail + Constraint Extraction + Agent Selection)
-  │
-  ├──[guardrail_allowed = False]──▶ guardrail_blocked ──▶ END
-  │
-  └──[guardrail_allowed = True]───▶ Dynamic Specialist Routing:
-        │
-        ├──▶ flight_agent   (AviationStack MCP: list_airports, list_airlines)
-        ├──▶ hotel_agent    (Tavily MCP: tavily_search)
-        ├──▶ weather_agent  (Custom Weather MCP: get_current_weather, get_forecast)
-        ├──▶ budget_agent   (ChatGroq budget feasibility analysis)
-        │
-        ▼
-  itinerary_agent (Draft itinerary + approval_request)
-        │
-        ▼
-  human_approval (LangGraph interrupt() — pauses for review)
-        │
-        ▼  [Resumed via POST /api/travel/approve -> Command(resume=...)]
-  final_agent (Polishes or revises plan into 7 sections)
-        │
-        ▼
-       END
+                        ┌──────────────────────┐
+                        │     User Request     │
+                        └──────────┬───────────┘
+                                   ▼
+                 ┌──────────────────────────────────┐
+                 │  Supervisor + Input Guardrail    │
+                 │  (Safety & Relevance Validation) │
+                 └────────┬────────────────┬────────┘
+                          │ Blocked        │ Allowed
+                          ▼                ▼
+            ┌───────────────────┐   ┌────────────────────────────┐
+            │ guardrail_blocked │   │ Dynamic Agent Selection &  │
+            │    (Safe Exit)    │   │ Constraint Extraction      │
+            └─────────┬─────────┘   └─────────────┬──────────────┘
+                      │                           ▼
+                      │       ┌───────────────────────────────────────┐
+                      │       │ Conditional Execution (Selected Only) │
+                      │       │  • flight_agent   (AviationStack MCP) │
+                      │       │  • hotel_agent    (Tavily HTTP MCP)   │
+                      │       │  • weather_agent  (Custom FastMCP)    │
+                      │       │  • budget_agent   (Cost & Feasibility)│
+                      │       └───────────────────┬───────────────────┘
+                      │                           ▼
+                      │             ┌───────────────────────────┐
+                      │             │      itinerary_agent      │
+                      │             │  (Generates Review Draft) │
+                      │             └─────────────┬─────────────┘
+                      │                           ▼
+                      │             ┌───────────────────────────┐
+                      │             │   human_approval (HITL)   │
+                      │             │  LangGraph interrupt()    │
+                      │             └─────────────┬─────────────┘
+                      │                           │ Command(resume=...)
+                      │                           ▼
+                      │             ┌───────────────────────────┐
+                      │             │        final_agent        │
+                      │             │ (Polishes / Revises Plan) │
+                      │             └─────────────┬─────────────┘
+                      │                           │
+                      └───────────────────────────┼───────────────────────────► END
 ```
 
 ### Shared State (`TravelState`)
-- `messages`: Accumulated LangChain conversation messages (`AnyMessage`)
+- `messages`: Accumulated LangChain conversation messages (`Annotated[list[AnyMessage], operator.add]`)
 - `user_query`: Original user travel prompt
 - `guardrail_allowed` / `guardrail_reason`: Input guardrail decision and explanation
 - `selected_agents`: Ordered list of specialist agents chosen by the supervisor
@@ -77,7 +150,7 @@ supervisor (Input Guardrail + Constraint Extraction + Agent Selection)
 
 ---
 
-## 🔌 MCP Servers & Tools
+## 5. 🔌 MCP Servers & Tools
 
 Configured in [`mcp_client.py`](./mcp_client.py) using `MultiServerMCPClient`:
 
@@ -94,13 +167,29 @@ Built with `mcp.server.fastmcp.FastMCP("Weather MCP Server")`, exposing:
 
 ---
 
-## 📁 Project Structure
+## 6. 🧰 Tech Stack Breakdown
+
+| Category | Technology / Package | Role in TripMate AI |
+| :--- | :--- | :--- |
+| **Agent Orchestration** | **LangGraph** (`StateGraph`, `interrupt`, `Command`) | Builds the conditional agent graph, manages state reducers, and pauses/resumes HITL execution. |
+| **LLM Framework & Model** | **LangChain Core**, **LangChain Groq** (`ChatGroq` with `openai/gpt-oss-20b`) | Powers guardrails, supervisor routing, constraint extraction, specialist synthesis, budget analysis, itinerary drafting, and final polishing. |
+| **MCP Layer** | **MCP Python SDK** (`FastMCP`), **`langchain-mcp-adapters`** (`MultiServerMCPClient`), **`uv` / `uvx`** | Exposes custom weather tools (`get_current_weather`, `get_forecast`) and bridges Tavily HTTP + AviationStack stdio MCP tools into LangChain. |
+| **External Data APIs** | **OpenWeather API**, **AviationStack API**, **Tavily API** | Supplies live weather/forecasts, airport/airline reference data, and web search results for accommodations and travel context. |
+| **Backend & Serving** | **FastAPI**, **Uvicorn**, **Jinja2**, **Pydantic**, **python-dotenv**, **certifi**, **nest_asyncio** | Serves the web UI and REST/JSON endpoints (`/api/travel`, `/api/travel/approve`, `/health`), with SSL bundle configuration. |
+| **Persistence** | **PostgreSQL**, **`psycopg`**, **`psycopg_pool`**, **`langgraph-checkpoint-postgres`** | Persists graph checkpoints and interrupted thread state inside the `part3_hitl` schema. |
+| **Frontend & Packaging** | **HTML5**, **CSS3**, **JavaScript**, **`marked.js`**, **`html2pdf.js`**, **Docker** | Renders the planner interface, Markdown output, and PDF export, and packages the app for container deployment. |
+
+---
+
+## 7. 📁 Project Structure & API Endpoints
+
+### Folder Structure
 
 ```text
 TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Mcp--Supervisor-HITL-Guardrails/
 ├── app.py                         # FastAPI server, /api/travel, /api/travel/approve, /health
 ├── backend.py                     # LangGraph StateGraph, Supervisor, Guardrail, HITL & PostgresSaver
-├── mcp_client.py                  # MultiServerMCPClient setup & lazy tool initializers
+├── mcp_client.py                  # MultiServerMCPClient setup, lazy tool initializers & destination extractor
 ├── custom_weather_mcp_server.py   # Local FastMCP stdio server for OpenWeatherMap
 ├── templates/
 │   └── index.html                 # Web UI template
@@ -108,6 +197,7 @@ TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Mcp--Supervisor-HITL-Gua
 │   ├── script.js                  # Frontend API calls, thread ID storage, Markdown & PDF export
 │   └── style.css                  # Application styling
 ├── requirements.txt               # Pinned Python dependencies
+├── demo (2).excalidraw            # Architecture diagram (Excalidraw)
 ├── Dockerfile                     # Container build configuration (port 8000)
 ├── .dockerignore
 ├── .gitignore
@@ -115,9 +205,7 @@ TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph-Mcp--Supervisor-HITL-Gua
 └── README.md
 ```
 
----
-
-## 🌐 API Endpoints (`app.py`)
+### API Endpoints (`app.py`)
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
@@ -148,33 +236,7 @@ The graph resumes from the PostgreSQL checkpoint and returns the final 7-section
 
 ---
 
-## ⚙️ Environment Variables
-
-Create a `.env` file in the project root (ignored by Git via `.gitignore`):
-
-```env
-GROQ_API_KEY=your_groq_api_key
-DATABASE_URL=postgresql://user:password@host:port/dbname
-TAVILY_API_KEY=your_tavily_api_key
-AVIATIONSTACK_API_KEY=your_aviationstack_api_key
-OPENWEATHER_API_KEY=your_openweather_api_key
-```
-
-Optional LangSmith tracing variables:
-```env
-LANGSMITH_TRACING_V2=true
-LANGSMITH_ENDPOINT=https://api.smith.langchain.com
-LANGSMITH_API_KEY=your_langsmith_api_key
-LANGSMITH_PROJECT=tripmate-ai
-```
-
-> **Notes**:
-> - `backend.py` automatically appends `sslmode=require` to `DATABASE_URL` if not already present and stores checkpoints in the `part3_hitl` schema.
-> - `mcp_client.py` reads `AVIATIONSTACK_API_KEY` from `.env` and forwards it to `aviationstack-mcp` as `AVIATION_STACK_API_KEY`.
-
----
-
-## 🚀 Getting Started
+## 8. 🚀 Getting Started & Setup
 
 ### Prerequisites
 - Python 3.11+
@@ -209,10 +271,39 @@ Install dependencies:
 pip install -r requirements.txt
 ```
 
-### 3. Configure `.env`
-Add `GROQ_API_KEY`, `DATABASE_URL`, `TAVILY_API_KEY`, `AVIATIONSTACK_API_KEY`, and `OPENWEATHER_API_KEY` to `.env`.
+### 3. Configure Environment Variables (`.env`)
 
-### 4. Run the Application
+Create a `.env` file in the project root (ignored by Git via `.gitignore`):
+
+```env
+GROQ_API_KEY=your_groq_api_key
+TAVILY_API_KEY=your_tavily_api_key
+AVIATIONSTACK_API_KEY=your_aviationstack_api_key
+OPENWEATHER_API_KEY=your_openweather_api_key
+DATABASE_URL=postgresql://user:password@host:5432/dbname?sslmode=require
+```
+
+Optional LangSmith tracing variables:
+```env
+LANGSMITH_TRACING_V2=true
+LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+LANGSMITH_API_KEY=your_langsmith_api_key
+LANGSMITH_PROJECT=tripmate-ai
+```
+
+> **Notes**:
+> - `backend.py` automatically appends `sslmode=require` to `DATABASE_URL` if not already present.
+> - `mcp_client.py` reads `AVIATIONSTACK_API_KEY` from `.env` and forwards it to `aviationstack-mcp` as `AVIATION_STACK_API_KEY`.
+
+### 4. Initialize the `part3_hitl` PostgreSQL Schema
+
+Run once in pgAdmin Query Tool or `psql` against your target PostgreSQL database:
+```sql
+CREATE SCHEMA IF NOT EXISTS part3_hitl;
+```
+`backend.py` sets `options="-c search_path=part3_hitl,public"` and calls `checkpointer.setup()` to initialize the checkpoint tables within that schema.
+
+### 5. Run the Application
 
 ```bash
 python app.py
@@ -224,11 +315,11 @@ Or run Uvicorn directly:
 uvicorn app:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-Open `http://127.0.0.1:8000` in your browser, or test the API docs at `http://127.0.0.1:8000/docs`.
+Open `http://127.0.0.1:8000` in your browser, explore the Swagger docs at `http://127.0.0.1:8000/docs`, or visit the live deployment at [https://tripmate-ai-a-multi-agent-travel-planner-g65z.onrender.com](https://tripmate-ai-a-multi-agent-travel-planner-g65z.onrender.com).
 
 ---
 
-## 🐳 Run with Docker
+## 9. 🐳 Run with Docker
 
 Build the Docker image:
 ```bash
@@ -244,14 +335,13 @@ docker run -p 8000:8000 --env-file .env tripmate-ai
 
 ---
 
-## 🧰 Tech Stack
+## 10. 🧪 Testing & Deployment Notes
 
-- **Agent Orchestration**: LangGraph (`StateGraph`, `interrupt`, `Command`), LangChain Core
-- **MCP Integration**: `mcp` (`FastMCP`), `langchain-mcp-adapters` (`MultiServerMCPClient`), Tavily MCP, `aviationstack-mcp`
-- **LLM Provider**: Groq (`openai/gpt-oss-20b` via `langchain-groq`)
-- **State Persistence**: PostgreSQL (`langgraph-checkpoint-postgres`, `psycopg`, `psycopg_pool`)
-- **External APIs**: Tavily Search, AviationStack, OpenWeatherMap
-- **Backend & Frontend**: FastAPI, Uvicorn, Pydantic, Jinja2, Vanilla JS, `marked.js`, `html2pdf.js`
+* **Live Deployment:** [https://tripmate-ai-a-multi-agent-travel-planner-g65z.onrender.com](https://tripmate-ai-a-multi-agent-travel-planner-g65z.onrender.com)
+* **HITL Revision Flow:** Submit a multi-aspect trip prompt via `POST /api/travel` (e.g., 6 days in Tokyo with flights, hotels, weather, and budget), inspect the paused draft itinerary (`requires_approval: true`), then call `POST /api/travel/approve` with `approved: false` and revision `feedback` (such as adding specific neighborhoods or dietary preferences) to verify `final_agent` applies the changes.
+* **Selective Routing & Direct Approval:** Submit a narrower prompt (e.g., 4 days in Dubai with flights and hotels), confirm `selected_agents` only includes the needed specialists, and resume with `approved: true` to finalize.
+* **Guardrail Enforcement:** Test with an off-topic coding prompt or a harmful/unsafe request to confirm `guardrail_blocked` stops execution early with `guardrail_allowed: false`.
+* **Cloud Deployment:** `mcp_client.py` includes dynamic path fallback (`Path(__file__).resolve().parent` and `sys.executable`) so `stdio` MCP servers spawn reliably across local Windows environments and Linux containers.
 
 ---
 
